@@ -1,0 +1,94 @@
+name: Squash Consecutive Author Commits
+
+on:
+  push:
+    branches:
+      - tools
+  workflow_dispatch:
+    inputs:
+      target_branch:
+        description: 'Branch to squash commits on'
+        required: true
+        default: 'luajit'
+      commit_message:
+        description: 'Optional custom commit message (defaults to first commit message in streak)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: squash-${{ inputs.target_branch || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  squash-commits:
+    # Prevent infinite loop when the workflow force-pushes the squashed commit
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target branch with full history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_branch || github.ref_name }}
+          fetch-depth: 0
+
+      - name: Squash consecutive commits by the latest author
+        env:
+          CUSTOM_MSG: ${{ inputs.commit_message }}
+          TARGET_BRANCH: ${{ inputs.target_branch || github.ref_name }}
+        run: |
+          if [ -z "$TARGET_BRANCH" ]; then
+            echo "Error: TARGET_BRANCH is empty."
+            exit 1
+          fi
+
+          LATEST_AUTHOR_EMAIL=$(git log -1 --format='%ae')
+          LATEST_AUTHOR_NAME=$(git log -1 --format='%an')
+
+          git config user.name "$LATEST_AUTHOR_NAME"
+          git config user.email "$LATEST_AUTHOR_EMAIL"
+
+          BASE_COMMIT=$(git log --format='%H %ae' | awk -v auth="$LATEST_AUTHOR_EMAIL" '$2 != auth {print $1; exit}')
+
+          if [ -z "$BASE_COMMIT" ]; then
+            COMMIT_COUNT=$(git rev-list --count HEAD)
+            FIRST_COMMIT=$(git rev-list --max-parents=0 HEAD | tail -n 1)
+          else
+            COMMIT_COUNT=$(git rev-list --count "${BASE_COMMIT}..HEAD")
+            FIRST_COMMIT=$(git rev-list --reverse "${BASE_COMMIT}..HEAD" | head -n 1)
+          fi
+
+          if [ "$COMMIT_COUNT" -le 1 ]; then
+            echo "Only 1 consecutive commit by ${LATEST_AUTHOR_NAME}. Nothing to squash."
+            exit 0
+          fi
+
+          FIRST_MSG=$(git log -1 --format='%B' "$FIRST_COMMIT")
+          MSG="${CUSTOM_MSG:-$FIRST_MSG}"
+
+          if [ -z "$BASE_COMMIT" ]; then
+            git checkout --orphan temp-squash-branch
+            git commit -m "$MSG"
+            git branch -M "$TARGET_BRANCH"
+          else
+            git reset --soft "$BASE_COMMIT"
+            git commit -m "$MSG"
+          fi
+
+          git push --force-with-lease origin "HEAD:refs/heads/${TARGET_BRANCH}"
+          echo "Successfully squashed ${COMMIT_COUNT} commits into 1 using message from ${FIRST_COMMIT}."
+
+      - name: Wipe previous workflow runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          gh run list --repo "$GITHUB_REPOSITORY" --limit 1000 --json databaseId --jq '.[].databaseId' | while read -r id; do
+            if [ "$id" != "$CURRENT_RUN_ID" ]; then
+              gh run delete "$id" --repo "$GITHUB_REPOSITORY" || true
+            fi
+          done
